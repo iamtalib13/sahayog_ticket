@@ -164,9 +164,15 @@ def get_data(filters=None):
 def get_employee_department(user=None):
     if not user:
         user = frappe.session.user
-    admin_store_roles = {"Admin Store Executive", "Admin Store Manager", "Admin Store"}
+    admin_roles = {
+        "Admin Store Executive",
+        "Admin Store Manager",
+        "Admin Store",
+        "Admin Support Executive",
+        "Admin Support Manager",
+    }
     user_roles = set(frappe.get_roles(user))
-    if user_roles & admin_store_roles:
+    if user_roles & admin_roles:
         return "Admin"
 
     employee = frappe.db.get_value(
