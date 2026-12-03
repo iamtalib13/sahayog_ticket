@@ -1342,6 +1342,19 @@ def get_password_field_visibility(ticket_name):
 
 
 @frappe.whitelist(allow_guest=False)
+def get_password_comment_visibility(ticket_name):
+    """Password/OTP comments on CBS tickets are visible only to password
+    viewers (assigned_to / show_password_to_employee) and admins."""
+    doc = frappe.get_doc("Sahayog Ticket", ticket_name)
+    doc.check_permission("read")
+    if doc.dept_name != "CBS":
+        return {"visible": True}
+    if frappe.session.user == "Administrator" or "System Manager" in frappe.get_roles():
+        return {"visible": True}
+    return {"visible": bool(doc.can_view_password())}
+
+
+@frappe.whitelist(allow_guest=False)
 def reset_user_password(email, new_password):
     try:
         user_name = frappe.db.get_value("User", {"email": email}, "name")
