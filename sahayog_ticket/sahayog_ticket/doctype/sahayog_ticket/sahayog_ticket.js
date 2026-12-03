@@ -3031,6 +3031,25 @@ function sync_agent_authorizer_grid(frm) {
   });
 }
 
+// Section labels "Old Agent Details" / "New Agent Details" should show only
+// for Agent Customer Mapping. The section breaks stay for the other request
+// types (layout/spacing unchanged); only their heading text is hidden.
+function sync_agent_section_labels(frm, cdt, cdn) {
+  if (frm.doc.ticket_type !== "Agent Service Request") return;
+  const row = agent_row(frm, cdt, cdn);
+  const grid = frm.fields_dict.request_detail && frm.fields_dict.request_detail.grid;
+  const gr = grid && grid.grid_rows_by_docname && grid.grid_rows_by_docname[cdn];
+  const form = gr && gr.grid_form;
+  if (!row || !form || !form.wrapper) return;
+
+  const show = row.sub_type === "Agent Customer Mapping";
+  ["agent_old_details_section", "agent_new_details_section"].forEach(function (fieldname) {
+    $(form.wrapper)
+      .find('[data-fieldname="' + fieldname + '"] .section-head')
+      .toggle(show);
+  });
+}
+
 function render_agent_dynamic_fields(frm, cdt, cdn) {
   if (frm.doc.ticket_type !== "Agent Service Request") return;
   sync_agent_authorizer_grid(frm);
@@ -3038,6 +3057,7 @@ function render_agent_dynamic_fields(frm, cdt, cdn) {
   const ctrl = agent_dynamic_ctrl(frm, cdn);
   if (!row || !ctrl) return;
   agent_item_key(row);
+  sync_agent_section_labels(frm, cdt, cdn);
   if (!row.sub_type) {
     ctrl._agent_fields = [];
     ctrl.html('<div class="text-muted small">Please select a Request Type.</div>');
