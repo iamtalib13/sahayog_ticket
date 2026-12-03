@@ -37,6 +37,7 @@ REQUEST_TYPES = {
         ("operative_account", "Operative Account Details", "Data", None, 0),
         ("savings_account", "Savings Account Details", "Data", None, 0),
         ("security_account", "Security Account Details", "Data", None, 0),
+        ("cif", "CIF", "Data", None, 0),
         ("dues_confirmation", "Outstanding / Dues Confirmation", "Data", None, 0),
     ],
     "Agent Account Mapping": [
