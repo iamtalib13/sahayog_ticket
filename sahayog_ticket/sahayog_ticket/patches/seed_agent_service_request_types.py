@@ -12,9 +12,10 @@ REQUEST_TYPES = {
         ("reason", "Reason", "Small Text", None, 1),
     ],
     "Agent Authorizer Mapping": [
-        ("existing_authorizer_id", "Existing Authorizer ID", "Link", "Employee", 0),
+        # Authorizer IDs are plain Data fields again (Employee link/SAH0 logic disabled).
+        ("existing_authorizer_id", "Existing Authorizer ID", "Data", None, 0),
         ("existing_authorizer_name", "Existing Authorizer Name", "Data", None, 0),
-        ("new_authorizer_id", "New Authorizer ID", "Link", "Employee", 1),
+        ("new_authorizer_id", "New Authorizer ID", "Data", None, 1),
         ("new_authorizer_name", "New Authorizer Name", "Data", None, 0),
         ("effective_date", "Effective Date", "Date", None, 0),
         ("reason", "Reason", "Small Text", None, 1),
