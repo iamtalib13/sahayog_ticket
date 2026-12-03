@@ -88,6 +88,8 @@
   const API = '/api/method/sahayog_ticket.sahayog_ticket.page.agent_service.agent_service_api.';
   const CSRF = window.csrf_token || '';
   let attachUrls = [];
+  let agentDetails = null;
+  let agentPrefilled = {};
 
   function call(method, args) {
     return fetch(API + method, {
@@ -127,6 +129,30 @@
 
   function renderFields(list) {
     document.getElementById('dynamic_fields').innerHTML = list.map(inputHtml).join('');
+    applyAgentPrefill();
+  }
+
+  // Fill request-type fields that the Agent master provides (CIF, existing
+  // mobile, etc.). Only values we auto-filled are refreshed on agent change.
+  function applyAgentPrefill() {
+    if (!agentDetails || !agentDetails.prefill) return;
+    Object.keys(agentDetails.prefill).forEach(function (key) {
+      const el = document.querySelector('#dynamic_fields [data-key="' + key + '"]');
+      if (!el) return;
+      const value = agentDetails.prefill[key] || '';
+      if (!el.value || agentPrefilled[key] === el.value) {
+        el.value = value;
+        agentPrefilled[key] = value;
+      }
+    });
+  }
+
+  function clearAgentPrefill() {
+    Object.keys(agentPrefilled).forEach(function (key) {
+      const el = document.querySelector('#dynamic_fields [data-key="' + key + '"]');
+      if (el && el.value === agentPrefilled[key]) el.value = '';
+    });
+    agentPrefilled = {};
   }
 
   document.getElementById('dynamic_fields').addEventListener('input', function (e) {
@@ -145,6 +171,8 @@
   document.getElementById('agent_code').addEventListener('change', function () {
     const code = this.value;
     if (!code) {
+      agentDetails = null;
+      clearAgentPrefill();
       document.getElementById('agent_name').value = '';
       document.getElementById('branch_code').value = '';
       document.getElementById('branch_name').value = '';
@@ -152,9 +180,11 @@
       return;
     }
     call('get_agent_details', { agent_code: code }).then(d => {
+      agentDetails = d || {};
       document.getElementById('agent_name').value = d.agent_name || '';
       document.getElementById('branch_code').value = d.branch_code || '';
       document.getElementById('branch_name').value = d.branch_name || '';
+      applyAgentPrefill();
       if (!d.agent_name) {
         document.getElementById('agent_hint').textContent = 'Agent not found';
         return;
