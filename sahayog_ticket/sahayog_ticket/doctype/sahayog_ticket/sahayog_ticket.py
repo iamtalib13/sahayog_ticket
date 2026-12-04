@@ -726,13 +726,13 @@ class SahayogTicket(Document):
 
 @frappe.whitelist()
 def can_assign_by_designation():
-    """Assign To visibility: designation ending with Executive/Manager."""
+    """Assign To visibility: designation containing Support Executive/Manager."""
     emp = frappe.db.get_value(
         "Employee", {"user_id": frappe.session.user}, "designation")
     if not emp:
         return False
     d = emp.strip().lower()
-    return d.endswith("executive") or d.endswith("manager")
+    return "support executive" in d or "support manager" in d
 
 
 @frappe.whitelist()
