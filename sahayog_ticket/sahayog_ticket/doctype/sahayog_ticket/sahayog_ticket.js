@@ -2370,6 +2370,14 @@ frappe.ui.form.on("Sahayog Ticket", {
       if (text.includes("added rows for Status Log") && !hasSystemManagerRole) {
         item.hide();
       }
+
+      // Always hide sensitive password field changes from timeline (all users including admin)
+      if (
+        text.includes("Show Password to Employee") ||
+        (text.includes("changed the value of Password") && text.includes("from"))
+      ) {
+        item.hide();
+      }
     });
   },
 });
