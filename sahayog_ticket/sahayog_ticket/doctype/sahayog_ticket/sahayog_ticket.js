@@ -650,9 +650,9 @@ frappe.ui.form.on("Sahayog Ticket", {
       //     frm.trigger("close_button");
       //   }
       // }
-      // Designation top-up (cached per session): designation ending with
-      // Executive/Manager can also assign. Skipped when role gate already
-      // fired (no duplicate button).
+      // Designation top-up (cached per session): designation containing
+      // "Support Executive" / "Support Manager" can also assign. Skipped when
+      // role gate already fired (no duplicate button).
       if (!assignRoleOk && !frappe.user.has_role("System Manager") && !frappe.user.has_role("CTO")) {
         if (window._asgDesig === true) {
           frm.trigger("assign_to_button");
@@ -1613,12 +1613,13 @@ frappe.ui.form.on("Sahayog Ticket", {
   },
   //  custom buttons for assign to with search and bar chart representation[assign to the executive with least tickets pending]
   custom_buttons: function (frm) {
-    // Check if user has any role containing "Manager"
-    let hasManagerRole = frappe.user_roles.some((role) =>
-      role.includes("Manager"),
+    // Only support-side managers get the pending-count assign dialog.
+    // (Branch/Audit/Sales/etc. Manager roles no longer see it.)
+    let hasSupportManagerRole = frappe.user_roles.some((role) =>
+      role.toLowerCase().includes("support manager"),
     );
 
-    if (hasManagerRole) {
+    if (hasSupportManagerRole) {
       frm.add_custom_button(__("Assign to"), function () {
         let assignedUser = frm.doc.assigned_to || "";
         frappe.call({
