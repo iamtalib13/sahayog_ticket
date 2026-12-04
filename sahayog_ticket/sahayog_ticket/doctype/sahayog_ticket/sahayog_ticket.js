@@ -35,6 +35,16 @@ frappe.dom.set_style(`
     }
 `, 'ticket-file-privacy-css');
 
+// Comments that mention secrets are hidden from non-viewers on CBS tickets.
+const SENSITIVE_COMMENT_KEYWORDS = [
+  "password", "passwd", "pwd", "otp", "one-time", "one time", "credential",
+];
+
+function is_sensitive_comment_text(text) {
+  const value = String(text || "").toLowerCase();
+  return SENSITIVE_COMMENT_KEYWORDS.some((keyword) => value.includes(keyword));
+}
+
 // --- 2. VUE INTERCEPTOR (MUTATION OBSERVER) ---
 // This continuously monitors the File Uploader modal and actively hides the Private toggles
 const ticketPrivacyObserver = new MutationObserver((mutations) => {
@@ -1371,6 +1381,7 @@ frappe.ui.form.on("Sahayog Ticket", {
   },
 
   assigned_to: function (frm) {
+    frm.trigger("hide_sensitive_timeline_comments");
     if (!frm.doc.assigned_to) return;
 
     frappe.db.get_value("User", frm.doc.assigned_to, "full_name", (r) => {
@@ -1390,7 +1401,12 @@ frappe.ui.form.on("Sahayog Ticket", {
     });
   },
 
+  show_password_to_employee: function (frm) {
+    frm.trigger("hide_sensitive_timeline_comments");
+  },
+
   dept_name: function (frm) {
+    frm.trigger("hide_sensitive_timeline_comments");
     frm.refresh_field("ticket_type");
     frm.set_query("ticket_type", function () {
       return {
@@ -1795,6 +1811,55 @@ frappe.ui.form.on("Sahayog Ticket", {
       ) {
         item.hide();
       }
+    });
+
+    frm.trigger("hide_sensitive_timeline_comments");
+  },
+
+  timeline_refresh: function (frm) {
+    frm.trigger("hide_sensitive_timeline_comments");
+  },
+
+  // CBS tickets: password/OTP comments only for assigned_to, the employee in
+  // Show Password to Employee, and admins (System Manager / Administrator).
+  hide_sensitive_timeline_comments: function (frm) {
+    if (!frm.timeline || !frm.timeline.wrapper || frm.is_new()) return;
+    if ((frm.doc.dept_name || "") !== "CBS") return;
+    if (
+      frappe.session.user === "Administrator" ||
+      frappe.user_roles.includes("System Manager")
+    ) {
+      return;
+    }
+
+    const apply = function (visible) {
+      frm.timeline.wrapper
+        .find('.timeline-item[data-doctype="Comment"]')
+        .each(function () {
+          const item = $(this);
+          if (!visible && is_sensitive_comment_text(item.text())) {
+            item.hide();
+            // Tag only the items hidden by this rule, so showing them again
+            // later does not override hide_timeline's own OTP hiding.
+            item.attr("data-pwd-comment-hidden", "1");
+          } else if (visible && item.attr("data-pwd-comment-hidden") === "1") {
+            item.show();
+            item.removeAttr("data-pwd-comment-hidden");
+          }
+        });
+    };
+
+    frappe.call({
+      method:
+        "sahayog_ticket.sahayog_ticket.doctype.sahayog_ticket.sahayog_ticket.get_password_comment_visibility",
+      args: { ticket_name: frm.doc.name },
+      callback: function (r) {
+        apply(!!(r.message && r.message.visible));
+      },
+      error: function () {
+        // Fail closed: if visibility cannot be checked, hide the comments.
+        apply(false);
+      },
     });
   },
 
