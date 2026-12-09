@@ -52,6 +52,7 @@
   "response_pending",
   "show_password_to_employee",
   "password",
+  "password_view_started_at",
   "section_break_45",
   "request_detail",
   "description",
@@ -548,9 +549,19 @@
   },
   {
    "depends_on": "eval:doc.dept_name==\"CBS\"",
+   "description": "This password is visible for 15 minutes from the first time you open this ticket. After that, it will be hidden.",
    "fieldname": "password",
    "fieldtype": "Small Text",
    "label": "Password"
+  },
+  {
+   "fieldname": "password_view_started_at",
+   "fieldtype": "Datetime",
+   "hidden": 1,
+   "label": "Password View Started At",
+   "no_copy": 1,
+   "print_hide": 1,
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 1,
