@@ -35,25 +35,25 @@ frappe.query_reports["Sahayog Ticket Report"] = {
       });
       d.show();
     });
-    const isHOUser =
+    let isHOUser =
       frappe.session.user === "Administrator" ||
       frappe.user.has_role("HO Support Executive") ||
       frappe.user.has_role("HO Support Manager");
+    let canFilterDepartment = isHOUser;
 
-    if (!isHOUser) {
+    if (!canFilterDepartment) {
       frappe.call({
         method: "sahayog_ticket.sahayog_ticket.report.sahayog_ticket_report.sahayog_ticket_report.get_employee_department",
         args: { user: frappe.session.user },
         callback: function (r) {
-          if (r.message) {
-            frappe.query_report.set_filter_value("department", r.message);
-            setTimeout(function () {
-              const deptFilter = report.get_filter("department");
-              if (deptFilter) {
-                deptFilter.$input.prop("disabled", true);
-              }
-            }, 500);
-          }
+          if (r.message === "HR") canFilterDepartment = true;
+          if (r.message) frappe.query_report.set_filter_value("department", r.message);
+          setTimeout(function () {
+            const deptFilter = report.get_filter("department");
+            if (deptFilter && !canFilterDepartment) {
+              deptFilter.$input.prop("disabled", true);
+            }
+          }, 500);
         },
         async: false,
       });
@@ -159,7 +159,7 @@ frappe.query_reports["Sahayog Ticket Report"] = {
                 "box-shadow": "0 0 8px rgba(0,0,0,0.4)",
               });
             }
-            if (!isHOUser) {
+            if (!canFilterDepartment) {
               $(".department-pill").css({
                 cursor: "not-allowed",
                 opacity: "0.5",

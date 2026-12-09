@@ -182,6 +182,12 @@ def get_employee_department(user=None):
         as_dict=True,
     )
     if employee:
+        employee_department = (employee.department or "").strip()
+        if (
+            "HR Support Executive" in user_roles
+            and employee_department.lower() == "human resource"
+        ):
+            return "HR"
         if employee.designation in ["IT MANAGER", "IT EXECUTIVE"]:
             return "IT"
         if employee.department:
