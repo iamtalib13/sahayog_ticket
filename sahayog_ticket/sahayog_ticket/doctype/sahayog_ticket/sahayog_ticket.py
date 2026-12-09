@@ -13,18 +13,19 @@ from frappe import _
 
 
 class SahayogTicket(Document):
+    PASSWORD_VISIBILITY_MINUTES = 15
+
     def onload(self):
         if getattr(self, "request_detail", None) is None:
             self.set("request_detail", [])
         if getattr(self, "status_log", None) is None:
             self.set("status_log", [])
+        self.start_password_view_window()
 
-    # password field is visible only to assigned_to and the employee
-    # selected in show_password_to_employee (nobody else, not even admin)
+    # Password values are visible only to the employee selected in
+    # show_password_to_employee (for one 15-minute window) and to admins.
     def get_password_viewers(self):
         viewers = set()
-        if self.assigned_to:
-            viewers.add(self.assigned_to)
         if self.show_password_to_employee:
             emp_user = frappe.db.get_value(
                 "Employee", self.show_password_to_employee, "user_id"
@@ -33,8 +34,73 @@ class SahayogTicket(Document):
                 viewers.add(emp_user)
         return viewers
 
-    def can_view_password(self):
+    def is_password_admin(self):
+        return (
+            frappe.session.user == "Administrator"
+            or "System Manager" in frappe.get_roles()
+        )
+
+    def is_password_employee(self):
         return frappe.session.user in self.get_password_viewers()
+
+    def password_window_expires_at(self):
+        if not self.password_view_started_at:
+            return None
+        return add_to_date(
+            self.password_view_started_at,
+            minutes=self.PASSWORD_VISIBILITY_MINUTES,
+        )
+
+    def is_password_window_active(self):
+        expires_at = self.password_window_expires_at()
+        return bool(expires_at) and now_datetime() <= expires_at
+
+    def password_view_seconds_left(self):
+        expires_at = self.password_window_expires_at()
+        if not expires_at:
+            return 0
+        return max(0, int((expires_at - now_datetime()).total_seconds()))
+
+    def start_password_view_window(self):
+        """Start the single 15-minute window when the selected employee opens
+        the ticket. Closing and reopening inside the window does not reset it,
+        and it never restarts after expiry."""
+        if not self.name or not self.password or self.password_view_started_at:
+            return
+        if self.dept_name != "CBS":
+            return
+        if not self.is_password_employee():
+            return
+        self.password_view_started_at = now_datetime()
+        frappe.db.set_value(
+            "Sahayog Ticket",
+            self.name,
+            "password_view_started_at",
+            self.password_view_started_at,
+            update_modified=False,
+        )
+
+    def reset_password_view_window(self):
+        """A new password or a new selected employee gets a fresh window."""
+        if not self.name:
+            return
+        old = frappe.db.get_value(
+            "Sahayog Ticket",
+            self.name,
+            ["password", "show_password_to_employee"],
+            as_dict=True,
+        ) or {}
+        password_changed = (self.password or "") != (old.get("password") or "")
+        employee_changed = (self.show_password_to_employee or "") != (
+            old.get("show_password_to_employee") or ""
+        )
+        if password_changed or employee_changed:
+            self.password_view_started_at = None
+
+    def can_view_password(self):
+        if self.is_password_admin():
+            return True
+        return self.is_password_employee() and self.is_password_window_active()
 
     def as_dict(self, *args, **kwargs):
         doc = super().as_dict(*args, **kwargs)
@@ -49,6 +115,11 @@ class SahayogTicket(Document):
             return
         stored_password = frappe.db.get_value("Sahayog Ticket", self.name, "password")
         if not stored_password:
+            return
+        # None means the field was not part of this save (partial/background
+        # update), so keep the stored value instead of clearing it.
+        if self.password is None:
+            self.password = stored_password
             return
         if self.password != stored_password and not self.can_view_password():
             self.password = stored_password
@@ -74,6 +145,7 @@ class SahayogTicket(Document):
         self.set_state_from_branch()
         self.notify_branch_on_resolution()
         self.protect_password()
+        self.reset_password_view_window()
 
 # sends email notification to branch when ticket is marked as Resolved or Closed
 # with fallback logic to find branch email by sol_id or branch name.
@@ -1337,19 +1409,38 @@ def get_user_details(username):
 def get_password_field_visibility(ticket_name):
     doc = frappe.get_doc("Sahayog Ticket", ticket_name)
     doc.check_permission("read")
-    # viewer always sees it, others only while no password is set yet (seeding)
-    return {"visible": bool(doc.can_view_password() or not doc.password)}
+    doc.start_password_view_window()
+
+    has_password = bool(doc.password)
+    can_view = doc.can_view_password()
+    expired = bool(
+        has_password
+        and doc.is_password_employee()
+        and not can_view
+        and doc.password_view_started_at
+    )
+    seconds_remaining = 0
+    if can_view and not doc.is_password_admin():
+        seconds_remaining = doc.password_view_seconds_left()
+
+    return {
+        "visible": bool(can_view or not has_password),
+        "expired": expired,
+        "has_password": has_password,
+        "seconds_remaining": seconds_remaining,
+        "password": doc.password if can_view else None,
+    }
 
 
 @frappe.whitelist(allow_guest=False)
 def get_password_comment_visibility(ticket_name):
-    """Password/OTP comments on CBS tickets are visible only to password
-    viewers (assigned_to / show_password_to_employee) and admins."""
+    """Password/OTP comments on CBS tickets are visible only to the selected
+    employee (inside the 15-minute window) and admins."""
     doc = frappe.get_doc("Sahayog Ticket", ticket_name)
     doc.check_permission("read")
     if doc.dept_name != "CBS":
         return {"visible": True}
-    if frappe.session.user == "Administrator" or "System Manager" in frappe.get_roles():
+    if doc.is_password_admin():
         return {"visible": True}
     return {"visible": bool(doc.can_view_password())}
 
