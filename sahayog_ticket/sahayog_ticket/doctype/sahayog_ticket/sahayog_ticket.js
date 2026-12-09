@@ -1819,6 +1819,22 @@ frappe.ui.form.on("Sahayog Ticket", {
 
   timeline_refresh: function (frm) {
     frm.trigger("hide_sensitive_timeline_comments");
+    frm.trigger("hide_password_changes_from_timeline");
+  },
+
+  // Hide Password-field history entries (the old/new value) from the timeline
+  // for every user, without changing any saved record.
+  hide_password_changes_from_timeline: function (frm) {
+    if (!frm.timeline || !frm.timeline.wrapper) return;
+    frm.timeline.wrapper.find(".timeline-item").each(function () {
+      const text = $(this).text();
+      if (
+        text.includes("Show Password to Employee") ||
+        text.includes("changed the value of Password")
+      ) {
+        $(this).hide();
+      }
+    });
   },
 
   // CBS tickets: password/OTP comments only for assigned_to, the employee in
