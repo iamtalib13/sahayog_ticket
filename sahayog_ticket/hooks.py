@@ -114,7 +114,11 @@ permission_query_conditions = {
 
 doc_events = {
     "Comment": {
+        "before_insert": "sahayog_ticket.sahayog_ticket.doctype.sahayog_ticket.chat_notifications.block_password_comments",
         "after_insert": "sahayog_ticket.sahayog_ticket.doctype.sahayog_ticket.chat_notifications.send_chat_notification"
+    },
+    "Version": {
+        "before_insert": "sahayog_ticket.sahayog_ticket.doctype.sahayog_ticket.chat_notifications.mask_password_in_version"
     }
 }
 

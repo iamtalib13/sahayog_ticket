@@ -1774,12 +1774,21 @@ frappe.ui.form.on("Sahayog Ticket", {
     frm.toggle_display("assigned_it", false);
   },
 
-  // password is shown only to assigned_to / show_password_to_employee
+  // password is visible only to the selected employee for one 15-minute
+  // window (started when they open the ticket) and to admins.
   toggle_password_field: function (frm) {
     const set_hidden = (hidden) => frm.set_df_property("password", "hidden", hidden);
+    const set_read_only = (ro) =>
+      frm.set_df_property("password", "read_only", ro ? 1 : 0);
+
+    if (frm._password_hide_timer) {
+      clearTimeout(frm._password_hide_timer);
+      frm._password_hide_timer = null;
+    }
 
     if (frm.is_new()) {
       set_hidden(0);
+      set_read_only(0);
       return;
     }
 
@@ -1790,8 +1799,41 @@ frappe.ui.form.on("Sahayog Ticket", {
       args: { ticket_name: frm.doc.name },
       freeze: false,
       callback: function (r) {
-        const visible = r.message && r.message.visible;
-        set_hidden(visible ? 0 : 1);
+        const msg = r.message || {};
+        const visible = !!msg.visible;
+
+        if (visible) {
+          set_hidden(0);
+          set_read_only(0);
+          if (msg.password) {
+            frm.doc.password = msg.password;
+            frm.refresh_field("password");
+          }
+        } else if (msg.expired) {
+          // Window over: keep the field visible, but not the value.
+          set_hidden(0);
+          set_read_only(1);
+          frm.doc.password = "********";
+          frm.refresh_field("password");
+        } else {
+          set_hidden(1);
+        }
+
+        if (visible && msg.seconds_remaining > 0) {
+          frm._password_hide_timer = setTimeout(function () {
+            frm._password_hide_timer = null;
+            set_read_only(1);
+            frm.doc.password = "********";
+            frm.refresh_field("password");
+            frappe.show_alert(
+              {
+                message: __("Password visibility window expired"),
+                indicator: "orange",
+              },
+              5
+            );
+          }, msg.seconds_remaining * 1000);
+        }
       },
     });
   },
@@ -1819,6 +1861,22 @@ frappe.ui.form.on("Sahayog Ticket", {
 
   timeline_refresh: function (frm) {
     frm.trigger("hide_sensitive_timeline_comments");
+    frm.trigger("hide_password_changes_from_timeline");
+  },
+
+  // Hide Password-field history entries (the old/new value) from the timeline
+  // for every user, without changing any saved record.
+  hide_password_changes_from_timeline: function (frm) {
+    if (!frm.timeline || !frm.timeline.wrapper) return;
+    frm.timeline.wrapper.find(".timeline-item").each(function () {
+      const text = $(this).text();
+      if (
+        text.includes("Show Password to Employee") ||
+        text.includes("changed the value of Password")
+      ) {
+        $(this).hide();
+      }
+    });
   },
 
   // CBS tickets: password/OTP comments only for assigned_to, the employee in

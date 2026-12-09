@@ -1,6 +1,76 @@
 import re
 import frappe
+from frappe import _
 from frappe.utils import strip_html_tags
+
+
+def block_password_comments(doc, method=None):
+    """Reject comments that contain the ticket's actual Password field value.
+
+    Only the real stored password is blocked. Normal comments such as
+    "Password reset done" are allowed. Running this in before_insert means the
+    comment is never stored and the after_insert notification hook never runs.
+    """
+    if doc.reference_doctype != "Sahayog Ticket":
+        return
+    if doc.comment_type not in ("Comment", "Info"):
+        return
+
+    stored_password = frappe.db.get_value(
+        "Sahayog Ticket", doc.reference_name, "password"
+    )
+    stored_password = (stored_password or "").strip().lower()
+    if not stored_password:
+        return
+
+    text = strip_html_tags(doc.content or "").strip().lower()
+    if not text:
+        return
+
+    # Avoid false positives when the password is very short: require an exact
+    # match for values below 4 characters.
+    contains_password = (
+        stored_password in text if len(stored_password) >= 4 else text == stored_password
+    )
+
+    if contains_password:
+        frappe.throw(
+            _(
+                "The password from the ticket Password field cannot be posted "
+                "in comments."
+            ),
+            title=_("Password comment blocked"),
+        )
+
+
+def mask_password_in_version(doc, method=None):
+    """Never store password changes in Version history.
+
+    Saving the Password field creates a Version entry (track_changes), and the
+    Desk timeline shows its old/new values. That is the "password goes to
+    comments" behaviour users see. Drop the password entry before the Version
+    is saved so the change can never leak from the timeline, API or database.
+    Other field changes in the same save are kept.
+    """
+    if doc.ref_doctype != "Sahayog Ticket" or not doc.data:
+        return
+
+    try:
+        data = frappe.parse_json(doc.data)
+    except Exception:
+        return
+    if not data or not data.get("changed"):
+        return
+
+    changed = data["changed"]
+    kept = [
+        entry for entry in changed if not (entry and entry[0] == "password")
+    ]
+    if len(kept) == len(changed):
+        return
+
+    data["changed"] = kept
+    doc.data = frappe.as_json(data, indent=None, separators=(",", ":"))
 
 
 def send_chat_notification(doc, method=None):
