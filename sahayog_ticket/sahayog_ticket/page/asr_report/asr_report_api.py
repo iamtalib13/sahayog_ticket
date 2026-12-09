@@ -4,7 +4,7 @@ Audience: System Manager, Employee (same as existing Script Report).
 """
 
 import frappe
-from frappe.utils import getdate, get_time
+from frappe.utils import getdate, get_time, now_datetime, add_to_date
 
 TICKET_TYPE = "Account Service Request"
 
@@ -76,15 +76,32 @@ def _is_sensitive(text):
 
 def _can_view_ticket_password(ticket):
     """Mirror SahayogTicket.can_view_password without loading the full doc."""
-    assigned = frappe.db.get_value("Sahayog Ticket", ticket, "assigned_to")
-    if assigned and frappe.session.user == assigned:
+    user = frappe.session.user
+    if user == "Administrator" or "System Manager" in frappe.get_roles():
         return True
-    emp = frappe.db.get_value("Sahayog Ticket", ticket, "show_password_to_employee")
-    if emp:
-        emp_user = frappe.db.get_value("Employee", emp, "user_id")
-        if emp_user and frappe.session.user == emp_user:
-            return True
-    return False
+
+    row = frappe.db.get_value(
+        "Sahayog Ticket",
+        ticket,
+        ["password", "show_password_to_employee", "password_view_started_at"],
+        as_dict=True,
+    )
+    if not row:
+        return False
+    if not row.password:
+        return False
+    if not row.show_password_to_employee or not row.password_view_started_at:
+        return False
+
+    emp_user = frappe.db.get_value(
+        "Employee", row.show_password_to_employee, "user_id"
+    )
+    if not emp_user or emp_user != user:
+        return False
+
+    return now_datetime() <= add_to_date(
+        row.password_view_started_at, minutes=15
+    )
 
 
 def _ticket_updates(ticket):
