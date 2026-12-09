@@ -40,6 +40,37 @@ def get_columns():
     ]
 
 
+def get_matching_ticket_departments(user=None):
+    """Departments a Support Executive/Manager can see through their roles."""
+    if not user:
+        user = frappe.session.user
+    if user == "Administrator":
+        return []
+
+    roles = frappe.get_roles(user) or []
+    support_roles = [
+        role
+        for role in roles
+        if "support executive" in role.lower() or "support manager" in role.lower()
+    ]
+    if not support_roles:
+        return []
+
+    matching_departments = frappe.get_all(
+        "Departsection Role",
+        filters={"role": ["in", support_roles]},
+        pluck="parent",
+    ) or []
+
+    employee_department = (
+        frappe.db.get_value("Employee", {"user_id": user}, "department") or ""
+    ).strip()
+    if employee_department:
+        matching_departments.append(employee_department)
+
+    return list({dept for dept in matching_departments if dept})
+
+
 # ----------------------------------------
 # Data — Single table query, no JOINs
 # ----------------------------------------
@@ -106,6 +137,12 @@ def get_data(filters=None):
         elif to_date:
             conditions.append("st.creation <= %s")
             params.append(f"{to_date} 23:59:59")
+
+    matching_departments = get_matching_ticket_departments()
+    if matching_departments and not (filters or {}).get("department"):
+        placeholders = ", ".join(["%s"] * len(matching_departments))
+        conditions.append(f"st.dept_name IN ({placeholders})")
+        params.extend(matching_departments)
 
     where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
 
@@ -182,6 +219,12 @@ def get_employee_department(user=None):
         as_dict=True,
     )
     if employee:
+        employee_department = (employee.department or "").strip()
+        if (
+            "HR Support Executive" in user_roles
+            and employee_department.lower() == "human resource"
+        ):
+            return "HR"
         if employee.designation in ["IT MANAGER", "IT EXECUTIVE"]:
             return "IT"
         if employee.department:
