@@ -17,3 +17,6 @@ sahayog_ticket.sahayog_ticket.patches.add_agent_read_for_employee
 sahayog_ticket.sahayog_ticket.patches.add_agent_customer_branch_fields
 sahayog_ticket.sahayog_ticket.patches.set_new_agent_code_link
 sahayog_ticket.sahayog_ticket.patches.hide_shalini_team_workspace
+# Disabled: existing records must not be changed. Old password values are only
+# hidden in the UI; the stored Version rows are left untouched.
+# sahayog_ticket.sahayog_ticket.patches.scrub_ticket_password_versions
