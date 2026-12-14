@@ -112,6 +112,8 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 		progressClosed: false, // user ne progress dialog band kiya
 		exportDone: false,
 		exportPollTimer: null,
+		exportBaselineFile: null,
+		exportBaselineReady: false,
 	};
 
 	// Clear every filter and tab selection, then reload from page 1.
@@ -2329,6 +2331,28 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 		if (state.exportPollTimer) { clearInterval(state.exportPollTimer); state.exportPollTimer = null; }
 	}
 
+	// Is export se pehle bani latest file ko baseline maano — polling
+	// usi file ko dobara download nahi karegi, sirf nayi file pakdegi.
+	function captureExportBaseline() {
+		const prefix = IS_AGENT ? "Agent_Service_Report" : "Account_Service_Report";
+		frappe.call({
+			method: "frappe.client.get_list",
+			args: {
+				doctype: "File",
+				filters: { owner: frappe.session.user, file_name: ["like", prefix + "%"] },
+				fields: ["file_name"],
+				order_by: "creation desc",
+				limit_page_length: 1,
+			},
+			callback(r) {
+				const b = (r.message || [])[0];
+				state.exportBaselineFile = b ? b.file_name : null;
+				state.exportBaselineReady = true;
+			},
+			error() { /* baseline nahi mila to since-check chalega */ },
+		});
+	}
+
 	function startExportPolling() {
 		stopExportPolling();
 		const prefix = IS_AGENT ? "Agent_Service_Report" : "Account_Service_Report";
@@ -2356,7 +2380,9 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 				callback(r) {
 					const f = (r.message || [])[0];
 					if (!f || state.exportDone) return;
-					if (Date.parse(String(f.creation).replace(" ", "T")) < since) return;
+					if (state.exportBaselineReady) {
+						if (f.file_name === state.exportBaselineFile) return;
+					} else if (Date.parse(String(f.creation).replace(" ", "T")) < since) return;
 					state.exportDone = true;
 					stopExportPolling();
 					state.exporting = false;
@@ -2383,6 +2409,9 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 		state.progressClosed = false;
 		state.exportDone = false;
 		stopExportPolling();
+		state.exportBaselineFile = null;
+		state.exportBaselineReady = false;
+		captureExportBaseline();
 		state.exporting = true;
 		state.exportStartedAt = Date.now();
 		setExportButton(true);
@@ -2413,6 +2442,7 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 					if (!state.exportListener) {
 						state.exportListener = true;
 						frappe.realtime.on(API.exportEvent, function (m) {
+							if (state.exportDone) return;
 							m = m || {};
 							state.exportDone = true;
 							stopExportPolling();
