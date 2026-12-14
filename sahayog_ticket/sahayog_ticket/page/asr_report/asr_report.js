@@ -110,6 +110,8 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 		colSearch: {},      // per-column text search {key: text}
 		exporting: false,   // CSV export in progress (duplicate-click guard)
 		progressClosed: false, // user ne progress dialog band kiya
+		exportDone: false,
+		exportPollTimer: null,
 	};
 
 	// Clear every filter and tab selection, then reload from page 1.
@@ -2322,6 +2324,52 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 		}
 	}
 
+	// Socket band ho to bhi: nayi export-file bane to download kar do.
+	function stopExportPolling() {
+		if (state.exportPollTimer) { clearInterval(state.exportPollTimer); state.exportPollTimer = null; }
+	}
+
+	function startExportPolling() {
+		stopExportPolling();
+		const prefix = IS_AGENT ? "Agent_Service_Report" : "Account_Service_Report";
+		const since = (state.exportStartedAt || Date.now()) - 30000;
+		state.exportPollTimer = setInterval(function () {
+			if (state.exportDone) { stopExportPolling(); return; }
+			if (Date.now() - (state.exportStartedAt || 0) > 30 * 60 * 1000) {
+				stopExportPolling();
+				state.exporting = false;
+				setExportButton(false);
+				setExportStatus("");
+				frappe.hide_progress && frappe.hide_progress();
+				frappe.msgprint(__("Export took too long. Please try again."));
+				return;
+			}
+			frappe.call({
+				method: "frappe.client.get_list",
+				args: {
+					doctype: "File",
+					filters: { owner: frappe.session.user, file_name: ["like", prefix + "%"] },
+					fields: ["file_name", "file_url", "creation"],
+					order_by: "creation desc",
+					limit_page_length: 1,
+				},
+				callback(r) {
+					const f = (r.message || [])[0];
+					if (!f || state.exportDone) return;
+					if (Date.parse(String(f.creation).replace(" ", "T")) < since) return;
+					state.exportDone = true;
+					stopExportPolling();
+					state.exporting = false;
+					setExportButton(false);
+					frappe.hide_progress && frappe.hide_progress();
+					setExportStatus(exportReadyChip(f));
+					triggerDownload(f.file_url, f.file_name);
+				},
+				error() { /* next tick dobara try karega */ },
+			});
+		}, 7000);
+	}
+
 	function exportCSV() {
 		if (!state.total) { frappe.msgprint(__("No data to export.")); return; }
 		if (state.exporting && Date.now() - (state.exportStartedAt || 0) < 10 * 60 * 1000) {
@@ -2333,6 +2381,8 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 		}
 
 		state.progressClosed = false;
+		state.exportDone = false;
+		stopExportPolling();
 		state.exporting = true;
 		state.exportStartedAt = Date.now();
 		setExportButton(true);
@@ -2364,6 +2414,8 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 						state.exportListener = true;
 						frappe.realtime.on(API.exportEvent, function (m) {
 							m = m || {};
+							state.exportDone = true;
+							stopExportPolling();
 							frappe.hide_progress && frappe.hide_progress();
 							state.exporting = false;
 							setExportButton(false);
@@ -2401,6 +2453,7 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 							});
 						}
 					}
+					startExportPolling();
 					// Button turant wapas — dobara click pe "already in progress" dikhega.
 					setExportStatus(exportProgressChip(null, null));
 					openExportProgress(0, __("{0} rows queued — please wait…", [msg.total || 0]));
