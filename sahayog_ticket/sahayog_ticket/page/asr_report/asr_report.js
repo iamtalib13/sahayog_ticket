@@ -22,6 +22,7 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 		attachFile:   API_BASE + "agent_attach_file_to_ticket",
 		export:       API_BASE + "agent_export_report",
 		exportEvent:  "asr_agent_export_ready",
+		progressEvent: "asr_agent_export_progress",
 	} : {
 		filterOptions: "sahayog_ticket.sahayog_ticket.page.asr_report.asr_report_api.get_filter_options",
 		report:       "sahayog_ticket.sahayog_ticket.page.asr_report.asr_report_api.get_report_data",
@@ -31,6 +32,7 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 		attachFile:   "sahayog_ticket.sahayog_ticket.page.asr_report.asr_report_api.attach_file_to_ticket",
 		export:       "sahayog_ticket.sahayog_ticket.page.asr_report.asr_report_api.export_report",
 		exportEvent:  "asr_export_ready",
+		progressEvent: "asr_export_progress",
 	};
 
 	const AGENT_COLUMNS = [
@@ -106,6 +108,8 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 		subStatus: "",      // "" or one of Open/In-Progress/Closed/Resolved
 		summary:   {},      // global status counts (ignores status filter)
 		colSearch: {},      // per-column text search {key: text}
+		exporting: false,   // CSV export in progress (duplicate-click guard)
+		progressClosed: false, // user ne progress dialog band kiya
 	};
 
 	// Clear every filter and tab selection, then reload from page 1.
@@ -404,6 +408,7 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 			padding:8px 16px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;">
 			<div id="asr-main-tabs" style="display:inline-flex;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:8px;padding:2px;gap:2px;"></div>
 			<div id="asr-sub-tabs" style="display:inline-flex;gap:6px;margin-left:auto;flex-wrap:wrap;"></div>
+			<div id="asr-export-status" style="flex:0 0 auto;display:flex;align-items:center;"></div>
 		</div>
 	`).insertBefore($filterBar);
 	function tabCounts() {
@@ -2243,8 +2248,95 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 	}
 
 	// ── Export CSV (small → instant; large → background job) ─────────────────
+	if (!document.getElementById("asr-export-spin-style")) {
+		$(`<style id="asr-export-spin-style">
+			@keyframes asr-spin { to { transform: rotate(360deg); } }
+		</style>`).appendTo(document.head);
+	}
+	const EXPORT_SPINNER = `<span style="display:inline-block;width:11px;height:11px;
+		border:2px solid rgba(255,255,255,.45);border-top-color:#fff;border-radius:50%;
+		animation:asr-spin .7s linear infinite;vertical-align:-1px;margin-right:6px;"></span>`;
+
+	function setExportButton(busy) {
+		const $btn = page.btn_primary;
+		if (!$btn || !$btn.length) return;
+		if (busy) {
+			$btn.prop("disabled", true)
+				.html(`${EXPORT_SPINNER} <span class="hidden-xs"> ${__("Exporting…")} </span>`);
+		} else {
+			page.set_primary_action(__("Export CSV"), () => exportCSV(), "download");
+		}
+	}
+
+	function exportChip(inner, color, bg, border) {
+		return `<span style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;
+			color:${color};background:${bg};border:1px solid ${border};border-radius:999px;
+			padding:3px 10px;">${inner}</span>`;
+	}
+
+	function exportProgressChip(percent, count) {
+		const pct = percent != null ? ` ${percent}%` : "";
+		const suffix = count ? ` — ${count} ${__("tickets")}` : "";
+		return exportChip(
+			`<span style="display:inline-block;width:10px;height:10px;border:2px solid #bae6fd;
+				border-top-color:#0369a1;border-radius:50%;animation:asr-spin .7s linear infinite;"></span>
+				${__("Export in progress…")}${pct}${suffix}`,
+			"#0369a1", "#f0f9ff", "#bae6fd");
+	}
+
+	function exportReadyChip(m) {
+		if (!m || !m.file_url) return "";
+		return exportChip(
+			`✓ ${__("Export ready")}
+				<a href="${frappe.utils.escape_html(m.file_url)}" target="_blank"
+					style="color:#0f766e;font-weight:600;text-decoration:underline;">
+					${__("Download")}${m.rows ? ` (${m.rows})` : ""}</a>
+				<a href="#" class="asr-dl-close" title="${__("Dismiss")}"
+					style="color:#64748b;text-decoration:none;">×</a>`,
+			"#0f766e", "#f0fdfa", "#99f6e4");
+	}
+
+	function setExportStatus(html) {
+		$("#asr-export-status").html(html || "");
+	}
+
+	function triggerDownload(url, name) {
+		if (!url) return;
+		const a = document.createElement("a");
+		a.href = url;
+		a.download = name || "";
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+		frappe.show_alert({ message: __("Download started."), indicator: "green" }, 3);
+	}
+
+	function openExportProgress(percent, description) {
+		if (state.progressClosed) return;
+		const dlg = frappe.show_progress(
+			__("Preparing your export…"), percent || 0, 100, description, false);
+		if (dlg && !dlg.__asrBound) {
+			dlg.__asrBound = true;
+			// User ne band kiya → dobara na kholo; chip chalta rahe.
+			dlg.$wrapper.on("hidden.bs.modal", function () { state.progressClosed = true; });
+		}
+	}
+
 	function exportCSV() {
 		if (!state.total) { frappe.msgprint(__("No data to export.")); return; }
+		if (state.exporting && Date.now() - (state.exportStartedAt || 0) < 10 * 60 * 1000) {
+			frappe.show_alert({
+				message: __("Export already in progress. Please wait."),
+				indicator: "orange",
+			}, 3);
+			return;
+		}
+
+		state.progressClosed = false;
+		state.exporting = true;
+		state.exportStartedAt = Date.now();
+		setExportButton(true);
+		frappe.show_alert({ message: __("Preparing your file…"), indicator: "blue" }, 3);
 
 		frappe.call({
 			method: API.export,
@@ -2260,38 +2352,79 @@ frappe.pages["asr-report"].on_page_load = function (wrapper) {
 					a.download = msg.filename || `${IS_AGENT ? "Agent" : "Account"}_Service_Report_${frappe.datetime.nowdate()}.csv`;
 					a.click();
 					URL.revokeObjectURL(url);
+					state.exporting = false;
+					setExportButton(false);
+					frappe.show_alert({ message: __("Download started."), indicator: "green" }, 3);
 					return;
 				}
 
 				if (msg.mode === "queued") {
-					// Listen once for the background export to finish.
+					// Listen once for the background export to finish / fail.
 					if (!state.exportListener) {
 						state.exportListener = true;
 						frappe.realtime.on(API.exportEvent, function (m) {
+							m = m || {};
+							frappe.hide_progress && frappe.hide_progress();
+							state.exporting = false;
+							setExportButton(false);
+							if (m.error) {
+								setExportStatus("");
+								frappe.msgprint({
+									title: __("Export Failed"),
+									message: __("Your export could not be completed: {0}", [m.error]),
+									indicator: "red",
+								});
+								return;
+							}
+							setExportStatus(exportReadyChip(m));
+							$("#asr-export-status .asr-dl-close").off("click").on("click", function (e) {
+								e.preventDefault();
+								setExportStatus("");
+							});
 							frappe.msgprint({
 								title: __("Report Ready"),
 								message: __(
-									"Your export ({0} rows) is ready: <a href=\"{1}\" target=\"_blank\">{2}</a>",
+									"Your export ({0} rows) is ready — download should start automatically. If it did not start, click here: <a href=\"{1}\" target=\"_blank\">{2}</a>",
 									[m.rows || "", m.file_url || "#", m.file_name || "Download"]
 								),
 								indicator: "green",
 							});
+							triggerDownload(m.file_url, m.file_name);
 						});
+						if (API.progressEvent) {
+							frappe.realtime.on(API.progressEvent, function (m) {
+								if (m && m.percent != null) {
+									setExportStatus(exportProgressChip(m.percent, m.count));
+									openExportProgress(m.percent,
+										__("{0}% done — {1} tickets processed", [m.percent, m.count || ""]));
+								}
+							});
+						}
 					}
-					frappe.msgprint({
-						title: __("Export Started"),
+					// Button turant wapas — dobara click pe "already in progress" dikhega.
+					setExportStatus(exportProgressChip(null, null));
+					openExportProgress(0, __("{0} rows queued — please wait…", [msg.total || 0]));
+					setExportButton(false);
+					frappe.show_alert({
 						message: __(
-							"Large export ({0} rows) started in background. You will get a notification and an email with the download link.",
+							"Export started ({0} rows). Please wait — the download link will appear here when it is ready.",
 							[msg.total || 0]
 						),
 						indicator: "blue",
-					});
+					}, 6);
 					return;
 				}
 
+				state.exporting = false;
+				setExportButton(false);
 				frappe.msgprint(__("No data to export."));
 			},
-			error: () => frappe.msgprint(__("Could not start the export. Please try again.")),
+			error() {
+				frappe.hide_progress && frappe.hide_progress();
+				state.exporting = false;
+				setExportButton(false);
+				frappe.msgprint(__("Could not start the export. Please try again."));
+			},
 		});
 	}
 
