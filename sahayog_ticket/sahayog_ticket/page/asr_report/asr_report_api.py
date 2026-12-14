@@ -422,6 +422,9 @@ def _attach_last_cpc_comment(data):
 
 # ── CSV export (sync for small data, background job for large data) ──
 SYNC_EXPORT_LIMIT = 2000  # rows handled synchronously; more → frappe.enqueue
+EXPORT_CHUNK_SIZE = 2000  # streaming: tickets fetched per DB round-trip
+EXPORT_JOB_QUEUE = "default"  # "bench worker" consumes all queues by default
+EXPORT_JOB_TIMEOUT = 3600  # large exports can legitimately run long
 
 CSV_HEADERS = [
     "Last Modified", "Ticket", "Creation Date", "Creation Time",
@@ -479,6 +482,44 @@ def _export_request_types_by_ticket(tickets):
     return req_map
 
 
+def _csv_line(vals):
+    """One CSV line, quoted exactly like the original exporter (parity)."""
+    return ",".join(
+        '"%s"' % str(v if v is not None else "").replace('"', '""')
+        for v in vals)
+
+
+def _account_csv_values(row, request_type):
+    """CSV cells for one (ticket, request_type) row.
+
+    Shared by the sync and streaming exporters so both emit identical output.
+    """
+    return [
+        _fmt_modified(row.get("modified")),
+        row.get("ticket"),
+        _fmt_date(row.get("creation_date")),
+        _fmt_time(row.get("creation_time")),
+        request_type,
+        row.get("sol_id"),
+        row.get("branch"),
+        row.get("status"),
+        row.get("response_pending"),
+        row.get("ticket_cycle"),
+        row.get("employee_id"),
+        row.get("employee_name"),
+        row.get("state"),
+        row.get("zone"),
+        row.get("region"),
+        row.get("district"),
+        row.get("resolved_by"),
+        _fmt_date(row.get("resolved_date")),
+        _fmt_time(row.get("resolved_time")),
+        row.get("remark"),
+        row.get("last_cpc_by"),
+        row.get("last_cpc_comment"),
+    ]
+
+
 def _build_export_csv(data):
     import io
 
@@ -490,38 +531,150 @@ def _build_export_csv(data):
     for row in data:
         request_types = req_map.get(row.get("ticket")) or [row.get("request_type") or ""]
         for request_type in request_types:
-            vals = [
-                _fmt_modified(row.get("modified")),
-                row.get("ticket"),
-                _fmt_date(row.get("creation_date")),
-                _fmt_time(row.get("creation_time")),
-                request_type,
-                row.get("sol_id"),
-                row.get("branch"),
-                row.get("status"),
-                row.get("response_pending"),
-                row.get("ticket_cycle"),
-                row.get("employee_id"),
-                row.get("employee_name"),
-                row.get("state"),
-                row.get("zone"),
-                row.get("region"),
-                row.get("district"),
-                row.get("resolved_by"),
-                _fmt_date(row.get("resolved_date")),
-                _fmt_time(row.get("resolved_time")),
-                row.get("remark"),
-                row.get("last_cpc_by"),
-                row.get("last_cpc_comment"),
-            ]
-            line = ",".join('"%s"' % str(v if v is not None else "").replace('"', '""') for v in vals)
-            buf.write(line + "\n")
-    return "﻿" + buf.getvalue()  # BOM so Excel opens it correctly
+            buf.write(_csv_line(_account_csv_values(row, request_type)) + "\n")
+    return "\ufeff" + buf.getvalue()  # BOM so Excel opens it correctly
 
 
 def _export_filename():
     from frappe.utils import nowdate
     return "Account_Service_Report_%s.csv" % nowdate()
+
+
+def _export_job_filename(prefix):
+    """Unique private filename so two exports never overwrite each other."""
+    from frappe.utils import nowdate, nowtime
+    stamp = (nowtime() or "").replace(":", "").replace(".", "")[:6] or "000000"
+    return "%s_%s_%s_%s.csv" % (prefix, nowdate(), stamp,
+                                frappe.generate_hash(length=4))
+
+
+def _register_export_file(fname, fpath):
+    """Register an already-written CSV as a private File.
+
+    File(content=...) loads the whole CSV into memory and enforces
+    max_file_size, which breaks very large exports, so we write straight to
+    disk and only create the File record here.
+    """
+    import os
+    doc = frappe.get_doc({
+        "doctype": "File",
+        "name": frappe.generate_hash(length=10),
+        "file_name": fname,
+        "file_url": "/private/files/" + fname,
+        "is_private": 1,
+        "folder": "Home",
+        "file_size": os.path.getsize(fpath),
+    })
+    doc.flags.ignore_permissions = True
+    doc.db_insert()
+    return doc
+
+
+def _publish_export_progress(user, event, count, percent):
+    try:
+        frappe.publish_realtime(event, {"count": count, "percent": percent},
+                                user=user)
+    except Exception:
+        pass
+
+
+def _notify_export_failure(job, connection, exc_type, exc_value, tb):
+    """Tell the user (and log) when a background export dies."""
+    try:
+        user = (job.kwargs or {}).get("user")
+    except Exception:
+        user = None
+    try:
+        frappe.publish_realtime("asr_export_ready", {"error": str(exc_value)},
+                                user=user)
+    except Exception:
+        pass
+    try:
+        frappe.log_error(frappe.get_traceback(), title="ASR export job failed")
+    except Exception:
+        pass
+    try:
+        from frappe.utils.background_jobs import truncate_failed_registry
+        truncate_failed_registry(job, connection, exc_type, exc_value, tb)
+    except Exception:
+        pass
+
+
+def _iter_export_data(filters, chunk_size=EXPORT_CHUNK_SIZE):
+    """Yield account export rows page-by-page (keyset) instead of all at once.
+
+    Keeps memory flat for huge exports and avoids the old per-ticket N+1
+    lookups. Reuses the same helpers as the page report so the CSV is
+    unchanged.
+    """
+    conditions, params = _build_conditions(filters)
+    where_clause = " AND ".join(conditions)
+    last = None
+    while True:
+        keyset = ""
+        query_params = list(params)
+        if last:
+            keyset = "AND (st.modified < %s OR (st.modified = %s AND st.name < %s))"
+            query_params += [last["modified"], last["modified"], last["ticket"]]
+        rows = frappe.db.sql(
+            f"""
+            SELECT
+                st.name AS ticket, st.status, st.response_pending,
+                st.employee_id, st.employee_name, st.sol_id, st.branch,
+                st.state, st.zone, st.region, st.district, st.assigned_to,
+                st.ticket_resolved_user AS resolved_by, st.ticket_resolved_on,
+                st.resolved_remark, st.creation, st.modified,
+                (
+                    SELECT GROUP_CONCAT(DISTINCT ti.request_type
+                                        ORDER BY ti.request_type SEPARATOR ', ')
+                    FROM `tabTicket Item` ti
+                    WHERE ti.parent = st.name
+                      AND IFNULL(ti.request_type, '') != ''
+                ) AS request_type,
+                DATE(st.ticket_resolved_on) AS resolved_date,
+                TIME(st.ticket_resolved_on) AS resolved_time
+            FROM `tabSahayog Ticket` st
+            WHERE {where_clause} {keyset}
+            ORDER BY st.modified DESC, st.name DESC
+            LIMIT %s
+            """,
+            query_params + [chunk_size],
+            as_dict=True,
+        )
+        if not rows:
+            break
+        last = rows[-1]
+
+        handoffs = _handoff_counts([t.ticket for t in rows])
+        data = []
+        for t in rows:
+            data.append({
+                "ticket": t.ticket,
+                "creation_date": str(getdate(t.creation)) if t.creation else "",
+                "creation_time": str(get_time(t.creation)) if t.creation else "",
+                "modified": str(t.modified) if t.modified else "",
+                "status": t.status or "",
+                "response_pending": t.response_pending or "",
+                "request_type": t.request_type or "",
+                "sol_id": t.sol_id or "",
+                "branch": t.branch or "",
+                "state": t.state or "",
+                "zone": t.zone or "",
+                "region": t.region or "",
+                "district": t.district or "",
+                "employee_id": t.employee_id or "",
+                "employee_name": t.employee_name or "",
+                "assigned_to": t.assigned_to or "",
+                "ticket_cycle": handoffs.get(t.ticket, 0),
+                "resolved_by": t.resolved_by or "",
+                "resolved_date": str(t.resolved_date) if t.resolved_date else "",
+                "resolved_time": str(t.resolved_time) if t.resolved_time else "",
+                "remark": (t.get("resolved_remark") or "").strip(),
+            })
+        _attach_last_cpc_comment(data)
+        yield data
+        if len(rows) < chunk_size:
+            break
 
 
 @frappe.whitelist()
@@ -548,24 +701,55 @@ def export_report(filters=None):
         export_report_job,
         filters=filters,
         user=frappe.session.user,
-        queue="long",
+        total=total,
+        queue=EXPORT_JOB_QUEUE,
+        timeout=EXPORT_JOB_TIMEOUT,
         job_id="asr_export_%s" % frappe.session.user,
         deduplicate=True,
+        on_failure=_notify_export_failure,
     )
     return {"mode": "queued", "total": total}
 
 
-def export_report_job(filters, user):
-    """Background CSV build: saves the file, notifies user (realtime + email)."""
-    data = get_report_data(filters=filters, page_no=1, page_size=10 ** 6)["data"]
-    content = _build_export_csv(data)
+def export_report_job(filters, user, total=None):
+    """Background CSV build (streamed): saves the file, notifies user."""
+    import os
 
-    file_doc = frappe.get_doc({
-        "doctype": "File",
-        "file_name": _export_filename(),
-        "is_private": 1,
-        "content": content,
-    }).insert(ignore_permissions=True)
+    fname = _export_job_filename("Account_Service_Report")
+    fpath = os.path.join(frappe.get_site_path("private", "files"), fname)
+    os.makedirs(os.path.dirname(fpath), exist_ok=True)
+    tmp_path = fpath + ".part"
+    tickets_written = 0
+    last_pct = -1
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="") as fh:
+            fh.write("\ufeff")
+            fh.write(",".join(CSV_HEADERS) + "\n")
+            for chunk in _iter_export_data(filters):
+                tickets = [row.get("ticket") for row in chunk if row.get("ticket")]
+                req_map = _export_request_types_by_ticket(tickets)
+                for row in chunk:
+                    request_types = (req_map.get(row.get("ticket"))
+                                     or [row.get("request_type") or ""])
+                    for request_type in request_types:
+                        fh.write(_csv_line(
+                            _account_csv_values(row, request_type)) + "\n")
+                tickets_written += len(chunk)
+                if total:
+                    pct = min(99, int(tickets_written * 100 / total))
+                    if pct >= last_pct + 5:
+                        last_pct = pct
+                        _publish_export_progress(
+                            user, "asr_export_progress", tickets_written, pct)
+        os.replace(tmp_path, fpath)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    file_doc = _register_export_file(fname, fpath)
     frappe.db.commit()
 
     file_url = file_doc.file_url
@@ -573,18 +757,22 @@ def export_report_job(filters, user):
 
     frappe.publish_realtime(
         "asr_export_ready",
-        {"file_url": file_url, "file_name": file_doc.file_name, "rows": len(data)},
+        {"file_url": file_url, "file_name": file_doc.file_name,
+         "rows": tickets_written},
         user=user,
     )
-    try:
-        frappe.sendmail(
-            recipients=[user],
-            subject="Account Service Report export is ready (%s rows)" % len(data),
-            message='Your Account Service Report export is ready.<br><br>'
-                    '<a href="%s">Download %s</a>' % (link, file_doc.file_name),
-        )
-    except Exception:
-        frappe.log_error("ASR export email failed", title="ASR export email failed")
+    # Email optional: har user ka email configured nahi hota, to skip.
+    recipient = (frappe.db.get_value("User", user, "email") or "").strip()
+    if recipient and "@" in recipient:
+        try:
+            frappe.sendmail(
+                recipients=[recipient],
+                subject="Account Service Report export is ready (%s rows)" % tickets_written,
+                message='Your Account Service Report export is ready.<br><br>'
+                        '<a href="%s">Download %s</a>' % (link, file_doc.file_name),
+            )
+        except Exception:
+            frappe.log_error("ASR export email failed", title="ASR export email failed")
 
 
 def _build_conditions(filters, exclude_status=False):
@@ -1271,44 +1459,139 @@ AGENT_CSV_HEADERS = [
 ]
 
 
+def _agent_csv_values(row):
+    """CSV cells for one agent ticket. Shared by sync + streaming."""
+    return [
+        _fmt_modified(row.get("modified")),
+        row.get("ticket"),
+        _fmt_date(row.get("creation_date")),
+        _fmt_time(row.get("creation_time")),
+        row.get("sub_type"),
+        row.get("agent_code"),
+        row.get("agent_name"),
+        row.get("branch_code"),
+        row.get("branch_name"),
+        row.get("status"),
+        row.get("response_pending"),
+        row.get("ticket_cycle"),
+        row.get("priority"),
+        row.get("assigned_to_name") or row.get("assigned_to"),
+        row.get("resolved_by"),
+        _fmt_date(row.get("resolved_date")),
+        _fmt_time(row.get("resolved_time")),
+        row.get("remark"),
+        row.get("last_cpc_by"),
+        row.get("last_cpc_comment"),
+    ]
+
+
 def _build_agent_export_csv(data):
     import io
 
     buf = io.StringIO()
     buf.write(",".join(AGENT_CSV_HEADERS) + "\n")
     for row in data:
-        vals = [
-            _fmt_modified(row.get("modified")),
-            row.get("ticket"),
-            _fmt_date(row.get("creation_date")),
-            _fmt_time(row.get("creation_time")),
-            row.get("sub_type"),
-            row.get("agent_code"),
-            row.get("agent_name"),
-            row.get("branch_code"),
-            row.get("branch_name"),
-            row.get("status"),
-            row.get("response_pending"),
-            row.get("ticket_cycle"),
-            row.get("priority"),
-            row.get("assigned_to_name") or row.get("assigned_to"),
-            row.get("resolved_by"),
-            _fmt_date(row.get("resolved_date")),
-            _fmt_time(row.get("resolved_time")),
-            row.get("remark"),
-            row.get("last_cpc_by"),
-            row.get("last_cpc_comment"),
-        ]
-        line = ",".join(
-            '"%s"' % str(v if v is not None else "").replace('"', '""')
-            for v in vals)
-        buf.write(line + "\n")
+        buf.write(_csv_line(_agent_csv_values(row)) + "\n")
     return "\ufeff" + buf.getvalue()
 
 
 def _agent_export_filename():
     from frappe.utils import nowdate
     return "Agent_Service_Report_%s.csv" % nowdate()
+
+
+def _notify_agent_export_failure(job, connection, exc_type, exc_value, tb):
+    try:
+        user = (job.kwargs or {}).get("user")
+    except Exception:
+        user = None
+    try:
+        frappe.publish_realtime("asr_agent_export_ready",
+                                {"error": str(exc_value)}, user=user)
+    except Exception:
+        pass
+    try:
+        frappe.log_error(frappe.get_traceback(),
+                         title="ASR agent export job failed")
+    except Exception:
+        pass
+    try:
+        from frappe.utils.background_jobs import truncate_failed_registry
+        truncate_failed_registry(job, connection, exc_type, exc_value, tb)
+    except Exception:
+        pass
+
+
+def _iter_agent_export_data(filters, chunk_size=EXPORT_CHUNK_SIZE):
+    """Yield agent export rows page-by-page (keyset), memory-safe."""
+    conditions, params = _build_agent_conditions(filters)
+    where_clause = " AND ".join(conditions)
+    last = None
+    while True:
+        keyset = ""
+        query_params = list(params)
+        if last:
+            keyset = "AND (st.modified < %s OR (st.modified = %s AND st.name < %s))"
+            query_params += [last["modified"], last["modified"], last["ticket"]]
+        rows = frappe.db.sql(
+            f"""
+            SELECT
+                st.name AS ticket, st.status, st.response_pending, st.priority,
+                st.assigned_to, st.assigned_to_name,
+                st.ticket_resolved_user AS resolved_by, st.ticket_resolved_on,
+                st.resolved_remark, st.creation, st.modified,
+                (SELECT ti.sub_type FROM `tabTicket Item` ti
+                  WHERE ti.parent = st.name LIMIT 1) AS sub_type,
+                (SELECT ti.agent_code FROM `tabTicket Item` ti
+                  WHERE ti.parent = st.name LIMIT 1) AS agent_code,
+                (SELECT ti.agent_name FROM `tabTicket Item` ti
+                  WHERE ti.parent = st.name LIMIT 1) AS agent_name,
+                (SELECT ti.branch_code FROM `tabTicket Item` ti
+                  WHERE ti.parent = st.name LIMIT 1) AS branch_code,
+                (SELECT ti.branch_name FROM `tabTicket Item` ti
+                  WHERE ti.parent = st.name LIMIT 1) AS branch_name,
+                DATE(st.ticket_resolved_on) AS resolved_date,
+                TIME(st.ticket_resolved_on) AS resolved_time
+            FROM `tabSahayog Ticket` st
+            WHERE {where_clause} {keyset}
+            ORDER BY st.modified DESC, st.name DESC
+            LIMIT %s
+            """,
+            query_params + [chunk_size],
+            as_dict=True,
+        )
+        if not rows:
+            break
+        last = rows[-1]
+
+        handoffs = _handoff_counts([t.ticket for t in rows])
+        data = []
+        for t in rows:
+            data.append({
+                "ticket": t.ticket,
+                "creation_date": str(getdate(t.creation)) if t.creation else "",
+                "creation_time": str(get_time(t.creation)) if t.creation else "",
+                "modified": str(t.modified) if t.modified else "",
+                "status": t.status or "",
+                "response_pending": t.response_pending or "",
+                "priority": t.priority or "",
+                "sub_type": t.sub_type or "",
+                "agent_code": t.agent_code or "",
+                "agent_name": t.agent_name or "",
+                "branch_code": t.branch_code or "",
+                "branch_name": t.branch_name or "",
+                "assigned_to": t.assigned_to or "",
+                "assigned_to_name": t.assigned_to_name or "",
+                "ticket_cycle": handoffs.get(t.ticket, 0),
+                "resolved_by": t.resolved_by or "",
+                "resolved_date": str(t.resolved_date) if t.resolved_date else "",
+                "resolved_time": str(t.resolved_time) if t.resolved_time else "",
+                "remark": (t.get("resolved_remark") or "").strip(),
+            })
+        _attach_last_cpc_comment(data)
+        yield data
+        if len(rows) < chunk_size:
+            break
 
 
 @frappe.whitelist()
@@ -1338,40 +1621,69 @@ def agent_export_report(filters=None):
         agent_export_report_job,
         filters=filters,
         user=frappe.session.user,
-        queue="long",
+        total=total,
+        queue=EXPORT_JOB_QUEUE,
+        timeout=EXPORT_JOB_TIMEOUT,
         job_id="asr_agent_export_%s" % frappe.session.user,
         deduplicate=True,
+        on_failure=_notify_agent_export_failure,
     )
     return {"mode": "queued", "total": total}
 
 
-def agent_export_report_job(filters, user):
-    data = agent_get_report_data(filters=filters, page_no=1,
-                                page_size=10 ** 6)["data"]
-    content = _build_agent_export_csv(data)
+def agent_export_report_job(filters, user, total=None):
+    import os
 
-    file_doc = frappe.get_doc({
-        "doctype": "File",
-        "file_name": _agent_export_filename(),
-        "is_private": 1,
-        "content": content,
-    }).insert(ignore_permissions=True)
+    fname = _export_job_filename("Agent_Service_Report")
+    fpath = os.path.join(frappe.get_site_path("private", "files"), fname)
+    os.makedirs(os.path.dirname(fpath), exist_ok=True)
+    tmp_path = fpath + ".part"
+    tickets_written = 0
+    last_pct = -1
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="") as fh:
+            fh.write("\ufeff")
+            fh.write(",".join(AGENT_CSV_HEADERS) + "\n")
+            for chunk in _iter_agent_export_data(filters):
+                for row in chunk:
+                    fh.write(_csv_line(_agent_csv_values(row)) + "\n")
+                tickets_written += len(chunk)
+                if total:
+                    pct = min(99, int(tickets_written * 100 / total))
+                    if pct >= last_pct + 5:
+                        last_pct = pct
+                        _publish_export_progress(
+                            user, "asr_agent_export_progress",
+                            tickets_written, pct)
+        os.replace(tmp_path, fpath)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    file_doc = _register_export_file(fname, fpath)
     frappe.db.commit()
 
     file_url = file_doc.file_url
     link = frappe.utils.get_url(file_url)
     frappe.publish_realtime(
         "asr_agent_export_ready",
-        {"file_url": file_url, "file_name": file_doc.file_name, "rows": len(data)},
+        {"file_url": file_url, "file_name": file_doc.file_name,
+         "rows": tickets_written},
         user=user,
     )
-    try:
-        frappe.sendmail(
-            recipients=[user],
-            subject="Agent Service Report export is ready (%s rows)" % len(data),
-            message='Your Agent Service Report export is ready.<br><br>'
-                    '<a href="%s">Download %s</a>' % (link, file_doc.file_name),
-        )
-    except Exception:
-        frappe.log_error("ASR agent export email failed",
-                         title="ASR agent export email failed")
+    # Email optional: har user ka email configured nahi hota, to skip.
+    recipient = (frappe.db.get_value("User", user, "email") or "").strip()
+    if recipient and "@" in recipient:
+        try:
+            frappe.sendmail(
+                recipients=[recipient],
+                subject="Agent Service Report export is ready (%s rows)" % tickets_written,
+                message='Your Agent Service Report export is ready.<br><br>'
+                        '<a href="%s">Download %s</a>' % (link, file_doc.file_name),
+            )
+        except Exception:
+            frappe.log_error("ASR agent export email failed",
+                             title="ASR agent export email failed")
