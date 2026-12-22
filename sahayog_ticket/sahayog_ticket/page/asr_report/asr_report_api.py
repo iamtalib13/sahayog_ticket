@@ -1110,6 +1110,69 @@ def _require_agent_ticket(ticket):
                      frappe.PermissionError)
 
 
+# "Agent Authorizer Mapping" tickets have no agent, so Agent Code / Agent Name
+# and the agent branch stay blank. For those rows only, the report shows the
+# ticket creator's branch instead. Display-only: nothing is stored on the doc.
+AUTHORIZER_MAPPING_SUBTYPE = "Agent Authorizer Mapping"
+
+
+def _attach_creator_branch(rows):
+    """Fill blank branch_code/branch_name from the creator's Employee record.
+
+    Only Agent Authorizer Mapping rows are touched, and only when the branch is
+    still blank, so every other request type keeps its existing behaviour.
+    """
+    targets = [
+        r for r in rows
+        if r.get("sub_type") == AUTHORIZER_MAPPING_SUBTYPE
+        and not (r.get("branch_code") and r.get("branch_name"))
+    ]
+    if not targets:
+        return
+
+    emp_ids = {str(r.get("employee_id") or "").strip() for r in targets}
+    owners = {str(r.get("owner") or "").strip() for r in targets}
+    emp_ids.discard("")
+    owners.discard("")
+    if not emp_ids and not owners:
+        return
+
+    conds, params = [], {}
+    if emp_ids:
+        conds.append("name IN %(ids)s")
+        params["ids"] = tuple(emp_ids)
+    if owners:
+        conds.append("user_id IN %(users)s")
+        params["users"] = tuple(owners)
+
+    emps = frappe.db.sql(
+        f"""SELECT name, user_id, sol_id, sahayog_branch, branch
+            FROM `tabEmployee`
+            WHERE {' OR '.join(conds)}
+            ORDER BY CASE WHEN status = 'Active' THEN 0 ELSE 1 END""",
+        params, as_dict=True)
+
+    by_id, by_user = {}, {}
+    for e in emps:
+        info = (
+            str(e.get("sol_id") or e.get("sahayog_branch") or "").strip(),
+            str(e.get("branch") or "").strip(),
+        )
+        by_id[e.get("name")] = info
+        if e.get("user_id"):
+            by_user.setdefault(e["user_id"], info)
+
+    for r in targets:
+        info = by_id.get(str(r.get("employee_id") or "").strip()) \
+            or by_user.get(str(r.get("owner") or "").strip())
+        if not info or not (info[0] or info[1]):
+            continue
+        if not r.get("branch_code"):
+            r["branch_code"] = info[0]
+        if not r.get("branch_name"):
+            r["branch_name"] = info[1]
+
+
 def _build_agent_conditions(filters, exclude_status=False):
     filters = filters or {}
     conditions = ["st.ticket_type = %s"]
@@ -1275,6 +1338,7 @@ def agent_get_report_data(filters=None, page_no=1, page_size=20):
             st.status, st.dept_name, st.response_pending, st.ticket_type,
             st.priority, st.assigned_to, st.assigned_to_name,
             st.employee_id, st.employee_name,
+            st.owner,
             st.state, st.zone, st.region, st.district,
             st.ticket_resolved_user AS resolved_by, st.ticket_resolved_on,
             st.resolved_remark, st.executive_remark, st.creation, st.modified,
@@ -1338,6 +1402,7 @@ def agent_get_report_data(filters=None, page_no=1, page_size=20):
             "assigned_to_name":  t.assigned_to_name or "",
             "employee_id":       t.employee_id or "",
             "employee_name":     t.employee_name or "",
+            "owner":             t.owner or "",
             "state":             t.state or "",
             "zone":              t.zone or "",
             "region":            t.region or "",
@@ -1376,6 +1441,7 @@ def agent_get_report_data(filters=None, page_no=1, page_size=20):
     summary.setdefault("Pending Operations", 0)
     summary.setdefault("Pending Branch", 0)
 
+    _attach_creator_branch(data)
     _attach_last_cpc_comment(data)
     return {
         "data": data, "total": total, "page_no": page_no,
@@ -1538,6 +1604,7 @@ def _iter_agent_export_data(filters, chunk_size=EXPORT_CHUNK_SIZE):
             SELECT
                 st.name AS ticket, st.status, st.response_pending, st.priority,
                 st.assigned_to, st.assigned_to_name,
+                st.employee_id, st.owner,
                 st.ticket_resolved_user AS resolved_by, st.ticket_resolved_on,
                 st.resolved_remark, st.creation, st.modified,
                 (SELECT ti.sub_type FROM `tabTicket Item` ti
@@ -1582,12 +1649,15 @@ def _iter_agent_export_data(filters, chunk_size=EXPORT_CHUNK_SIZE):
                 "branch_name": t.branch_name or "",
                 "assigned_to": t.assigned_to or "",
                 "assigned_to_name": t.assigned_to_name or "",
+                "employee_id": t.employee_id or "",
+                "owner": t.owner or "",
                 "ticket_cycle": handoffs.get(t.ticket, 0),
                 "resolved_by": t.resolved_by or "",
                 "resolved_date": str(t.resolved_date) if t.resolved_date else "",
                 "resolved_time": str(t.resolved_time) if t.resolved_time else "",
                 "remark": (t.get("resolved_remark") or "").strip(),
             })
+        _attach_creator_branch(data)
         _attach_last_cpc_comment(data)
         yield data
         if len(rows) < chunk_size:
