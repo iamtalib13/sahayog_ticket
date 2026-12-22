@@ -565,3 +565,134 @@ def list_cpc_users():
 def verify_and_close(ticket, remark=""):
     return _save_ticket(ticket, {"status": "Closed",
                                  "close_remark": remark or "Verified and closed"})
+
+
+# ---------------------------------------------------------------------------
+# Authorizer ID lookup (soft Employee link)
+#
+# Authorizer IDs are kept as plain Data fields on purpose: the Agent master
+# stores them as "SAH09517" while Employee names are plain numbers ("9517"),
+# and ~41% of the legacy auth IDs have no matching Employee record anymore.
+# A hard Link field would therefore break saving old tickets. These helpers
+# resolve the typed code to an Employee without blocking free text.
+# ---------------------------------------------------------------------------
+
+_AUTHORIZER_EMPLOYEE_FIELDS = [
+    "name", "employee_number", "employee_name", "designation", "status",
+    "sol_id", "sahayog_branch", "branch",
+]
+
+
+def _normalize_employee_code(code):
+    """SAH09517 / sah09517 / 09517 -> 9517 (Employee docname)."""
+    text = str(code or "").strip().upper().replace(" ", "")
+    if not text:
+        return ""
+    if text.startswith("SAH"):
+        text = text[3:]
+    return text.lstrip("0")
+
+
+def _authorizer_employee_dict(emp):
+    branch_code = str(emp.get("sol_id") or emp.get("sahayog_branch") or "").strip()
+    branch_name = str(emp.get("branch") or "").strip()
+    if branch_code and not branch_name:
+        branch_name = frappe.db.get_value(
+            "Sahayog Branch", {"sol_id": branch_code}, "branch"
+        ) or ""
+    return {
+        "employee_number": emp.get("employee_number") or emp.get("name") or "",
+        "employee_name": emp.get("employee_name") or "",
+        "designation": emp.get("designation") or "",
+        "status": emp.get("status") or "",
+        "branch_code": branch_code,
+        "branch_name": branch_name,
+    }
+
+
+@frappe.whitelist()
+def lookup_authorizer(code):
+    """Resolve an authorizer code to a minimal Employee record.
+
+    Returns {} when nothing matches so the caller can show a soft warning
+    while still letting the user save the typed value.
+    """
+    raw = str(code or "").strip()
+    normalized = _normalize_employee_code(raw)
+    if not normalized:
+        return {}
+
+    emp = frappe.db.get_value(
+        "Employee", {"name": normalized}, _AUTHORIZER_EMPLOYEE_FIELDS, as_dict=True
+    )
+    if not emp:
+        emp = frappe.db.get_value(
+            "Employee", {"employee_number": normalized},
+            _AUTHORIZER_EMPLOYEE_FIELDS, as_dict=True,
+        )
+    if not emp and "@" in raw:
+        emp = frappe.db.get_value(
+            "Employee", {"user_id": raw}, _AUTHORIZER_EMPLOYEE_FIELDS, as_dict=True
+        )
+    if not emp:
+        return {}
+    return _authorizer_employee_dict(emp)
+
+
+@frappe.whitelist()
+def search_authorizers(txt, limit=10):
+    """Employee suggestions for the authorizer ID autocomplete."""
+    text = str(txt or "").strip()
+    if len(text) < 2:
+        return []
+
+    try:
+        limit = max(1, min(int(limit or 10), 20))
+    except (TypeError, ValueError):
+        limit = 10
+
+    normalized = _normalize_employee_code(text)
+    like_text = f"%{text}%"
+    if normalized.isdigit():
+        # "sah0951" / "951" -> prefix match so 9510..9519 show up.
+        like_norm = f"{normalized}%"
+    else:
+        like_norm = f"%{normalized}%" if normalized else like_text
+
+    rows = frappe.db.sql(
+        """
+        SELECT name, employee_number, employee_name, designation, status
+        FROM `tabEmployee`
+        WHERE name LIKE %(like_norm)s
+           OR employee_number LIKE %(like_norm)s
+           OR employee_name LIKE %(like_text)s
+           OR user_id LIKE %(like_text)s
+        ORDER BY
+            CASE WHEN name = %(exact_norm)s
+                      OR employee_number = %(exact_norm)s
+                      OR user_id = %(exact_raw)s
+                 THEN 0 ELSE 1 END,
+            CASE WHEN status = 'Active' THEN 0 ELSE 1 END,
+            employee_name ASC
+        LIMIT %(limit)s
+        """,
+        {
+            "like_text": like_text,
+            "like_norm": like_norm,
+            "exact_norm": normalized,
+            "exact_raw": text,
+            "limit": limit,
+        },
+        as_dict=True,
+    )
+
+    out = []
+    for row in rows:
+        suffix = "" if row.get("status") == "Active" else f" ({row.get('status')})"
+        out.append({
+            "value": row.get("name") or "",
+            "label": f"{row.get('name')} - {row.get('employee_name')}{suffix}",
+            "employee_name": row.get("employee_name") or "",
+            "status": row.get("status") or "",
+        })
+    return out
