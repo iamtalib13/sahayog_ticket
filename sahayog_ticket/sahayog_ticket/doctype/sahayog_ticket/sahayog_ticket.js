@@ -3116,6 +3116,19 @@ const AGENT_LINK_FILL = {
 // Auto-filled from a Link field, so the user should not type over it.
 const AGENT_READONLY_KEYS = ["new_branch_code", "new_branch_name"];
 
+// Authorizer ID stays a plain Data field (editable), but the matching name is
+// auto-filled from Employee. The lookup is soft: an unknown code only shows a
+// warning and never blocks saving, because legacy IDs are not in Employee.
+const AGENT_AUTHORIZER_NAME_KEYS = {
+  existing_authorizer_id: "existing_authorizer_name",
+  new_authorizer_id: "new_authorizer_name",
+};
+const AGENT_AUTHORIZER_LOOKUP_API =
+  "sahayog_ticket.sahayog_ticket.page.agent_service.agent_service_api.lookup_authorizer";
+const AGENT_AUTHORIZER_SEARCH_API =
+  "sahayog_ticket.sahayog_ticket.page.agent_service.agent_service_api.search_authorizers";
+
+
 // Columns hidden only for Authorizer Mapping rows in the Request Detail grid.
 const AGENT_AUTHORIZER_GRID_FIELDS = [
   "agent_code", "agent_name", "branch_code", "branch_name",
@@ -3139,6 +3152,117 @@ function agent_prefill_value(info, key, values) {
     return ((info && info.account_numbers) || {})[type] || "";
   }
   return prefill[key] || "";
+}
+
+// ---------------------------------------------------------------------------
+// Authorizer ID -> Employee Name (soft link)
+// ---------------------------------------------------------------------------
+
+function agent_authorizer_hint(input, message, isError) {
+  const $input = $(input);
+  const $hint = $input.closest(".agent-field").find(".agent-authorizer-hint");
+  if ($hint.length) {
+    $hint.text(message || "").toggle(!!message);
+    $hint.css("color", isError ? "#d9534f" : "#6c757d");
+  }
+  $input.css("border-color", isError ? "#d9534f" : "");
+  if (isError && message) $input.attr("title", message);
+  else $input.removeAttr("title");
+}
+
+function agent_fill_authorizer_name(frm, cdt, cdn, ctrl, input, opts) {
+  const key = $(input).data("key");
+  const nameKey = AGENT_AUTHORIZER_NAME_KEYS[key];
+  if (!nameKey) return;
+
+  const raw = ($(input).val() || "").trim();
+  const nameInput = $(ctrl.wrapper).find('.agent-val[data-key="' + nameKey + '"]');
+  const silent = !!(opts && opts.silent);
+  // Silent lookups run on render (prefilled / saved values). Do not mark an
+  // untouched existing ticket dirty just because a name was auto-resolved.
+  const shouldSync = function () {
+    return !silent || frm.is_new() || frm.doc.__unsaved;
+  };
+
+  if (!raw) {
+    nameInput.val("");
+    agent_authorizer_hint(input, "", false);
+    if (shouldSync()) sync_agent_values(frm, cdt, cdn);
+    return;
+  }
+
+  frappe.call({
+    method: AGENT_AUTHORIZER_LOOKUP_API,
+    args: { code: raw },
+    callback: function (r) {
+      // Ignore a stale response if the user typed something else meanwhile.
+      if (($(input).val() || "").trim() !== raw) return;
+      const d = r.message || {};
+      if (d.employee_name) {
+        nameInput.val(d.employee_name);
+        const info = [];
+        if (d.branch_code || d.branch_name) {
+          info.push("Branch: " + [d.branch_code, d.branch_name].filter(Boolean).join(" - "));
+        }
+        if (d.status && d.status !== "Active") info.push("Status: " + d.status);
+        agent_authorizer_hint(input, info.join("  |  "), false);
+      } else {
+        nameInput.val("");
+        agent_authorizer_hint(input, silent ? "" : "Employee not found for " + raw, true);
+      }
+      if (shouldSync()) sync_agent_values(frm, cdt, cdn);
+    },
+  });
+}
+
+function agent_setup_authorizer_input(frm, cdt, cdn, ctrl, input) {
+  const $input = $(input);
+  $input.attr("autocomplete", "off");
+
+  if (typeof Awesomplete === "undefined") return;
+
+  const aw = new Awesomplete(input, {
+    minChars: 2,
+    maxItems: 8,
+    autoFirst: true,
+    list: [],
+    // Server already filtered the list; do not filter again client-side
+    // (a "sah0951" query would otherwise drop the "9510" suggestions).
+    filter: function () { return true; },
+    item: function (item) {
+      const li = document.createElement("li");
+      li.textContent = item.label;
+      return li;
+    },
+  });
+
+  let seq = 0;
+  const search = frappe.utils.debounce(function () {
+    const text = ($input.val() || "").trim();
+    if (text.length < 2) {
+      aw.list = [];
+      aw.evaluate();
+      return;
+    }
+    const mySeq = ++seq;
+    frappe.call({
+      method: AGENT_AUTHORIZER_SEARCH_API,
+      args: { txt: text, limit: 8 },
+      callback: function (r) {
+        if (mySeq !== seq) return;
+        aw.list = (r.message || []).map(function (row) {
+          return { label: row.label, value: row.value };
+        });
+        aw.evaluate();
+        if (aw.list.length) aw.open();
+      },
+    });
+  }, 250);
+
+  $input.on("input.agent-authorizer", search);
+  $input.on("awesomplete-selectcomplete", function () {
+    agent_fill_authorizer_name(frm, cdt, cdn, ctrl, input);
+  });
 }
 
 // Row-wise grid flags: Authorizer Mapping rows hide Agent Code/Name/Branch
@@ -3276,8 +3400,14 @@ function render_agent_dynamic_fields(frm, cdt, cdn) {
             '" value="' + agent_escape_html(val) + '">';
         } else {
           const readonly = AGENT_READONLY_KEYS.indexOf(key) !== -1 ? " readonly" : "";
-          html += '<input type="text" class="form-control agent-val" data-key="' + agent_escape_html(key) +
+          const isAuthorizer = !!AGENT_AUTHORIZER_NAME_KEYS[key];
+          html += '<input type="text" class="form-control agent-val' +
+            (isAuthorizer ? " agent-authorizer-id" : "") +
+            '" data-key="' + agent_escape_html(key) +
             '" value="' + agent_escape_html(val) + '"' + readonly + ">";
+          if (isAuthorizer) {
+            html += '<div class="agent-authorizer-hint" style="display:none;color:#d9534f;font-size:11px;margin-top:2px;"></div>';
+          }
         }
         html += "</div>";
       });
@@ -3291,6 +3421,12 @@ function render_agent_dynamic_fields(frm, cdt, cdn) {
       html += "</div>";
       html += "</div>";
       ctrl.html(html);
+      $(ctrl.wrapper).find(".agent-val.agent-authorizer-id").each(function () {
+        agent_setup_authorizer_input(frm, cdt, cdn, ctrl, this);
+        // Prefilled / saved value: resolve the name quietly (legacy IDs may
+        // not exist in Employee, so no red warning on load).
+        agent_fill_authorizer_name(frm, cdt, cdn, ctrl, this, { silent: true });
+      });
       if (row.sub_type === "Agent Customer Mapping") {
         const actionVal = $(ctrl.wrapper).find('.agent-val[data-key="action_type"]').val() || "";
         frappe.model.set_value(cdt, cdn, "agent_action_type", actionVal);
@@ -3431,6 +3567,9 @@ function render_agent_dynamic_fields(frm, cdt, cdn) {
         if (changedKey === "account_type") {
           const num = ((ctrl._agent_info && ctrl._agent_info.account_numbers) || {})[$(this).val()] || "";
           $(ctrl.wrapper).find('.agent-val[data-key="existing_account_number"]').val(num);
+        }
+        if (AGENT_AUTHORIZER_NAME_KEYS[changedKey]) {
+          agent_fill_authorizer_name(frm, cdt, cdn, ctrl, this);
         }
         sync_agent_values(frm, cdt, cdn);
         if (changedKey === "action_type") {
