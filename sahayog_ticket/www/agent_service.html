@@ -91,6 +91,12 @@
   let agentDetails = null;
   let agentPrefilled = {};
 
+  // Authorizer ID stays editable; the name is auto-filled from Employee.
+  const AUTHORIZER_NAME_KEYS = {
+    existing_authorizer_id: 'existing_authorizer_name',
+    new_authorizer_id: 'new_authorizer_name',
+  };
+
   function call(method, args) {
     return fetch(API + method, {
       method: 'POST',
@@ -122,7 +128,13 @@
     } else {
       const max = k === 'new_account_number' ? ' maxlength="15"'
         : k === 'new_mobile' ? ' maxlength="10"' : '';
-      input = '<input type="text" data-key="' + k + '"' + max + ' />';
+      const isAuthorizer = !!AUTHORIZER_NAME_KEYS[k];
+      input = '<input type="text" data-key="' + k + '"' + max +
+        (isAuthorizer ? ' class="authorizer-id" list="dl_' + k + '" autocomplete="off"' : '') + ' />';
+      if (isAuthorizer) {
+        input += '<datalist id="dl_' + k + '"></datalist>' +
+          '<div class="hint authorizer-hint" data-hint="' + k + '"></div>';
+      }
     }
     return '<div class="row"><label>' + (f.label || k) + req + '</label>' + input + '</div>';
   }
@@ -130,6 +142,7 @@
   function renderFields(list) {
     document.getElementById('dynamic_fields').innerHTML = list.map(inputHtml).join('');
     applyAgentPrefill();
+    refreshAuthorizerNames();
   }
 
   // Fill request-type fields that the Agent master provides (CIF, existing
@@ -155,12 +168,89 @@
     agentPrefilled = {};
   }
 
+  function authorizerEl(key) {
+    return document.querySelector('#dynamic_fields [data-key="' + key + '"]');
+  }
+
+  function setAuthorizerHint(key, msg, isError) {
+    const hint = document.querySelector('#dynamic_fields [data-hint="' + key + '"]');
+    if (hint) {
+      hint.textContent = msg || '';
+      hint.style.color = isError ? '#dc2626' : '';
+    }
+    const el = authorizerEl(key);
+    if (el) el.style.borderColor = isError ? '#dc2626' : '';
+  }
+
+  // Soft Employee lookup: fills the name field, but never blocks saving.
+  function lookupAuthorizer(key, opts) {
+    const silent = !!(opts && opts.silent);
+    const el = authorizerEl(key);
+    const nameKey = AUTHORIZER_NAME_KEYS[key];
+    if (!el || !nameKey) return;
+    const nameEl = authorizerEl(nameKey);
+    const raw = (el.value || '').trim();
+    if (!raw) {
+      if (nameEl) nameEl.value = '';
+      setAuthorizerHint(key, '', false);
+      return;
+    }
+    call('lookup_authorizer', { code: raw }).then(function (d) {
+      if ((el.value || '').trim() !== raw) return;  // stale response
+      if (nameEl) nameEl.value = (d && d.employee_name) || '';
+      if (d && d.employee_name) {
+        const info = [];
+        if (d.branch_code || d.branch_name) {
+          info.push('Branch: ' + [d.branch_code, d.branch_name].filter(Boolean).join(' - '));
+        }
+        if (d.status && d.status !== 'Active') info.push('Status: ' + d.status);
+        setAuthorizerHint(key, info.join(' | '), false);
+      } else {
+        setAuthorizerHint(key, silent ? '' : 'Employee not found for ' + raw, true);
+      }
+    }).catch(function () { /* keep the typed value */ });
+  }
+
+  function refreshAuthorizerNames() {
+    Object.keys(AUTHORIZER_NAME_KEYS).forEach(function (key) {
+      const el = authorizerEl(key);
+      if (el && (el.value || '').trim()) lookupAuthorizer(key, { silent: true });
+    });
+  }
+
+  let authorizerSearchTimer = null;
+  function searchAuthorizers(key) {
+    const el = authorizerEl(key);
+    const list = document.getElementById('dl_' + key);
+    if (!el || !list) return;
+    const text = (el.value || '').trim();
+    if (text.length < 2) { list.innerHTML = ''; return; }
+    clearTimeout(authorizerSearchTimer);
+    authorizerSearchTimer = setTimeout(function () {
+      call('search_authorizers', { txt: text, limit: 8 }).then(function (rows) {
+        list.innerHTML = '';
+        (rows || []).forEach(function (r) {
+          const opt = document.createElement('option');
+          opt.value = r.value;
+          opt.textContent = r.label;
+          list.appendChild(opt);
+        });
+      }).catch(function () { /* ignore */ });
+    }, 250);
+  }
+
   document.getElementById('dynamic_fields').addEventListener('input', function (e) {
     const key = e.target && e.target.dataset.key;
+    if (AUTHORIZER_NAME_KEYS[key]) { searchAuthorizers(key); return; }
     if (key !== 'new_account_number' && key !== 'new_mobile') return;
     const limit = key === 'new_account_number' ? 15 : 10;
     const val = e.target.value.replace(/\D/g, '').slice(0, limit);
     if (e.target.value !== val) e.target.value = val;
+  });
+
+  document.getElementById('dynamic_fields').addEventListener('change', function (e) {
+    const key = e.target && e.target.dataset.key;
+    if (AUTHORIZER_NAME_KEYS[key]) lookupAuthorizer(key);
   });
 
   call('get_agents', {}).then(list => {
@@ -177,6 +267,7 @@
       document.getElementById('branch_code').value = '';
       document.getElementById('branch_name').value = '';
       document.getElementById('agent_hint').textContent = '';
+      refreshAuthorizerNames();
       return;
     }
     call('get_agent_details', { agent_code: code }).then(d => {
@@ -185,6 +276,7 @@
       document.getElementById('branch_code').value = d.branch_code || '';
       document.getElementById('branch_name').value = d.branch_name || '';
       applyAgentPrefill();
+      refreshAuthorizerNames();
       if (!d.agent_name) {
         document.getElementById('agent_hint').textContent = 'Agent not found';
         return;
@@ -213,6 +305,8 @@
       document.getElementById('branch_code').value = '';
       document.getElementById('branch_name').value = '';
       document.getElementById('agent_hint').textContent = '';
+      agentDetails = null;
+      agentPrefilled = {};
     }
     if (!this.value) { renderFields([]); return; }
     call('get_fields', { sub_type: this.value }).then(renderFields).catch(e => show(e.message, 'error'));
