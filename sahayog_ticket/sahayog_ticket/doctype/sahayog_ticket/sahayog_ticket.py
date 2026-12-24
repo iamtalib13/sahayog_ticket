@@ -963,9 +963,9 @@ def get_counts(employee_id=None):
         rows = frappe.db.sql(
             """SELECT status, COUNT(*) as cnt
                FROM `tabSahayog Ticket`
-               WHERE employee_id = %s
+               WHERE employee_id = %s OR show_password_to_employee = %s
                GROUP BY status""",
-            (employee_id,),
+            (employee_id, employee_id),
             as_dict=True,
         )
     else:
@@ -983,6 +983,87 @@ def get_counts(employee_id=None):
         key = row.status.lower().replace("-", "_")
         counts[key] = row.cnt
     return counts
+
+
+@frappe.whitelist()
+def get_dashboard_tickets(
+    view_mode=None,
+    status=None,
+    summary_filter=None,
+    search=None,
+    limit_start=0,
+    limit_page_length=10,
+    count_only=0,
+):
+    """My Tickets dashboard list/count with the existing owner filter plus
+    tickets where the current user's Employee is selected to view the password."""
+    from sahayog_ticket.permission import sahayog_ticket_permission_query
+
+    user = frappe.session.user
+    is_admin = user == "Administrator"
+    roles = frappe.get_roles(user)
+    is_cpc = "CPC Loan User" in roles or "Operations Support Executive" in roles
+
+    conditions = []
+    values = []
+
+    permission_condition = sahayog_ticket_permission_query(user)
+    if permission_condition:
+        conditions.append(f"({permission_condition})")
+
+    if view_mode == "created":
+        conditions.append("`tabSahayog Ticket`.owner = %s")
+        values.append(user)
+    elif view_mode == "assigned":
+        conditions.append("`tabSahayog Ticket`.assigned_to = %s")
+        values.append(user)
+    elif not is_admin and not is_cpc:
+        employee = frappe.db.get_value("Employee", {"user_id": user}, "name")
+        if employee:
+            conditions.append(
+                "(`tabSahayog Ticket`.owner = %s"
+                " OR `tabSahayog Ticket`.show_password_to_employee = %s)"
+            )
+            values.extend([user, employee])
+        else:
+            conditions.append("`tabSahayog Ticket`.owner = %s")
+            values.append(user)
+
+    if status:
+        conditions.append("`tabSahayog Ticket`.status = %s")
+        values.append(status)
+    elif summary_filter == "pending":
+        conditions.append("`tabSahayog Ticket`.status IN ('Open', 'In-Progress')")
+    elif summary_filter == "completed":
+        conditions.append("`tabSahayog Ticket`.status IN ('Resolved', 'Closed')")
+
+    if search:
+        conditions.append(
+            "(`tabSahayog Ticket`.name LIKE %s OR `tabSahayog Ticket`.ticket_type LIKE %s)"
+        )
+        like = f"%{search}%"
+        values.extend([like, like])
+
+    where = " AND ".join(conditions) if conditions else "1=1"
+
+    if int(count_only or 0):
+        return frappe.db.sql(
+            f"SELECT COUNT(*) FROM `tabSahayog Ticket` WHERE {where}", values
+        )[0][0]
+
+    limit_page_length = int(limit_page_length or 10)
+    limit_start = int(limit_start or 0)
+    return frappe.db.sql(
+        f"""SELECT name, ticket_type, status, response_pending, creation, modified
+            FROM `tabSahayog Ticket`
+            WHERE {where}
+            ORDER BY modified DESC
+            LIMIT %s OFFSET %s""",
+        values + [limit_page_length, limit_start],
+        as_dict=True,
+    )
+
+
 @frappe.whitelist()
 def create_asset_request(ticket_id, employee_id, request_to, emp_name=None, designation=None, department=None, region=None, district=None, branch=None, phone=None, division=None, **kwargs):
     try:
