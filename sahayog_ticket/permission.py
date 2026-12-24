@@ -77,6 +77,17 @@ def has_permission(doc, ptype, user):
     return False
 import frappe
 
+def _password_shared_condition(user):
+    """Tickets where this user's Employee is selected to see the password."""
+    employee = frappe.db.get_value("Employee", {"user_id": user}, "name")
+    if not employee:
+        return ""
+    return (
+        " OR `tabSahayog Ticket`.show_password_to_employee = "
+        f"{frappe.db.escape(employee)}"
+    )
+
+
 def sahayog_ticket_permission_query(user):
     # --------------------------------------------------
     # Administrator → no restriction
@@ -106,6 +117,7 @@ def sahayog_ticket_permission_query(user):
         if "executive" in role_l:
             is_executive = True
 
+    password_shared = _password_shared_condition(user)
     user = frappe.db.escape(user)
 
     rl = [r.lower() for r in roles]
@@ -120,7 +132,7 @@ def sahayog_ticket_permission_query(user):
         return f"""
             (
                 `tabSahayog Ticket`.owner = {user}
-                OR `tabSahayog Ticket`.assigned_to = {user}
+                OR `tabSahayog Ticket`.assigned_to = {user}{password_shared}
             )
         """
 
@@ -132,7 +144,7 @@ def sahayog_ticket_permission_query(user):
             (
                 `tabSahayog Ticket`.dept_name = 'IT'
                 OR `tabSahayog Ticket`.owner = {user}
-                OR `tabSahayog Ticket`.assigned_to = {user}
+                OR `tabSahayog Ticket`.assigned_to = {user}{password_shared}
             )
         """
 
@@ -143,7 +155,7 @@ def sahayog_ticket_permission_query(user):
         return f"""
             (
                 `tabSahayog Ticket`.owner = {user}
-                OR `tabSahayog Ticket`.assigned_to = {user}
+                OR `tabSahayog Ticket`.assigned_to = {user}{password_shared}
                 OR (
                     `tabSahayog Ticket`.dept_name = 'IT'
                     AND (
@@ -164,7 +176,7 @@ def sahayog_ticket_permission_query(user):
             (
                 `tabSahayog Ticket`.dept_name = 'Operations'
                 OR `tabSahayog Ticket`.owner = {user}
-                OR `tabSahayog Ticket`.assigned_to = {user}
+                OR `tabSahayog Ticket`.assigned_to = {user}{password_shared}
             )
         """
 
@@ -175,6 +187,6 @@ def sahayog_ticket_permission_query(user):
         (
             `tabSahayog Ticket`.dept_name != 'IT'
             OR `tabSahayog Ticket`.owner = {user}
-            OR `tabSahayog Ticket`.assigned_to = {user}
+            OR `tabSahayog Ticket`.assigned_to = {user}{password_shared}
         )
     """
